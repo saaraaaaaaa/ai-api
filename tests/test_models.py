@@ -5,6 +5,7 @@ from ai_api.db.models import Conversation, Message
 def test_database_models_registered():
     assert "conversations" in Base.metadata.tables
     assert "messages" in Base.metadata.tables
+    assert Conversation.__tablename__ == "conversations"
 
 
 def test_message_has_conversation_foreign_key():
