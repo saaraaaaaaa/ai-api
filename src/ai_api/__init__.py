@@ -6,7 +6,7 @@ import uuid
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi import FastAPI, Request
-
+from ai_api.services.chat_service import generate_reply
 import uvicorn
 from fastapi import FastAPI
 
@@ -102,8 +102,10 @@ async def unexpected_exception_handler(
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
+    reply = generate_reply(request.message)
+
     return ChatResponse(
-        reply=f"You said: {request.message}",
+        reply=reply,
         model="stub",
     )
 
