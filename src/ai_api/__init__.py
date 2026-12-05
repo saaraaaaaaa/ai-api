@@ -74,6 +74,32 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(
+    request: Request,
+    exc: Exception,
+):
+    request_id = getattr(request.state, "request_id", None)
+
+    logger.exception(
+        json.dumps({
+            "event": "unhandled_exception",
+            "request_id": request_id,
+            "error_type": type(exc).__name__,
+        })
+    )
+
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "internal_server_error",
+                "message": "An unexpected error occurred",
+                "request_id": request_id,
+            }
+        },
+    )
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
     return ChatResponse(

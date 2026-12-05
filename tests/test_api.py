@@ -1,10 +1,33 @@
 from fastapi.testclient import TestClient
 
 from ai_api import app
-
+from ai_api import app, unexpected_exception_handler
 
 client = TestClient(app)
+def test_unexpected_error_response():
+    from fastapi.testclient import TestClient
+    from fastapi import FastAPI
 
+    test_app = FastAPI()
+
+    @test_app.exception_handler(Exception)
+    async def handler(request, exc):
+        return await unexpected_exception_handler(request, exc)
+
+    @test_app.get("/crash")
+    def crash():
+        raise RuntimeError("Database credentials leaked")
+
+    test_client = TestClient(
+        test_app,
+        raise_server_exceptions=False,
+    )
+
+    response = test_client.get("/crash")
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_server_error"
+    assert "Database credentials leaked" not in response.text
 
 def test_health_check():
     response = client.get("/health")
