@@ -1,12 +1,11 @@
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ai_api import app
 from ai_api import app, unexpected_exception_handler
 
 client = TestClient(app)
 def test_unexpected_error_response():
     from fastapi.testclient import TestClient
-    from fastapi import FastAPI
 
     test_app = FastAPI()
 
@@ -72,3 +71,17 @@ def test_chat_message_too_long():
     )
 
     assert response.status_code == 422
+def test_chat_validation_error_format():
+    response = client.post(
+        "/chat",
+        json={"message": ""},
+    )
+
+    assert response.status_code == 422
+
+    data = response.json()
+
+    assert data["error"]["code"] == "validation_error"
+    assert data["error"]["message"] == "Request validation failed"
+    assert len(data["error"]["details"]) > 0
+    assert data["error"]["details"][0]["field"] == "body.message"

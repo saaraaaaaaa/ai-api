@@ -3,14 +3,14 @@ import json
 import logging
 import time
 import uuid
+
+import uvicorn
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi import FastAPI, Request
-from ai_api.services.chat_service import generate_reply
-import uvicorn
-from fastapi import FastAPI
 
 from ai_api.schemas import ChatRequest, ChatResponse
+from ai_api.services.chat_service import generate_reply
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ai_api")
@@ -117,17 +117,4 @@ def main() -> None:
         port=8000,
     )
 
-def test_chat_validation_error_format():
-    response = client.post(
-        "/chat",
-        json={"message": ""},
-    )
 
-    assert response.status_code == 422
-
-    data = response.json()
-
-    assert data["error"]["code"] == "validation_error"
-    assert data["error"]["message"] == "Request validation failed"
-    assert len(data["error"]["details"]) > 0
-    assert data["error"]["details"][0]["field"] == "body.message"
