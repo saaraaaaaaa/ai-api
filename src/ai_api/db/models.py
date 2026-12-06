@@ -1,7 +1,15 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, Uuid, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ai_api.db.base import Base
@@ -9,6 +17,14 @@ from ai_api.db.base import Base
 
 class Conversation(Base):
     __tablename__ = "conversations"
+
+    __table_args__ = (
+        Index(
+            "ix_conversations_created_at_id",
+            "created_at",
+            "id",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid,
@@ -29,6 +45,15 @@ class Conversation(Base):
 
 class Message(Base):
     __tablename__ = "messages"
+
+    __table_args__ = (
+        Index(
+            "ix_messages_conversation_created_at_id",
+            "conversation_id",
+            "created_at",
+            "id",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid,

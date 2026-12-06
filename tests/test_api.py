@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 from ai_api import app, unexpected_exception_handler
 
 client = TestClient(app)
+
+
 def test_unexpected_error_response():
     from fastapi.testclient import TestClient
 
@@ -28,6 +30,7 @@ def test_unexpected_error_response():
     assert response.json()["error"]["code"] == "internal_server_error"
     assert "Database credentials leaked" not in response.text
 
+
 def test_health_check():
     response = client.get("/health")
 
@@ -42,10 +45,14 @@ def test_chat_success():
     )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "reply": "You said: Hello AI",
-        "model": "stub",
-    }
+
+    data = response.json()
+
+    assert data["reply"] == "You said: Hello AI"
+    assert data["model"] == "stub"
+    assert "conversation_id" in data
+
+    assert len(data["conversation_id"]) == 36
 
 
 def test_chat_empty_message():
@@ -64,6 +71,8 @@ def test_chat_missing_message():
     )
 
     assert response.status_code == 422
+
+
 def test_chat_message_too_long():
     response = client.post(
         "/chat",
@@ -71,6 +80,8 @@ def test_chat_message_too_long():
     )
 
     assert response.status_code == 422
+
+
 def test_chat_validation_error_format():
     response = client.post(
         "/chat",
