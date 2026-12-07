@@ -1,7 +1,7 @@
 [project]
 name = "ai-api"
 version = "0.1.0"
-description = "Add your description here"
+description = "Observable LLM inference API with bounded admission control, streaming, and load testing"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "sqlalchemy>=2.1.10",
     "uvicorn[standard]>=0.55.0",
     "httpx>=0.29.0",
+    "prometheus-client>=0.26.0",
 ]
 
 [project.scripts]
@@ -25,6 +26,11 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
+    "locust>=2.48.0",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
 ]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

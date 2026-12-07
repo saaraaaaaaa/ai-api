@@ -1,0 +1,56 @@
+services:
+  api:
+    environment:
+      LLM_API_KEY: sara
+      LLM_BASE_URL: http://vllm:8001/v1
+      LLM_MODEL: qwen3-0.6b
+      LLM_TIMEOUT_SECONDS: 180
+      LLM_MAX_RETRIES: 2
+      LLM_MAX_CONCURRENT_REQUESTS: 5
+      LLM_MAX_WAITING_REQUESTS: 20
+      LLM_QUEUE_TIMEOUT_SECONDS: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vllm:
+        condition: service_healthy
+
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: ai_api_vllm
+    profiles:
+      - gpu
+    ipc: host
+    gpus: all
+    ports:
+      - "8001:8001"
+    environment:
+      HF_HOME: /root/.cache/huggingface
+    volumes:
+      - huggingface_cache:/root/.cache/huggingface
+    command:
+      - --model
+      - Qwen/Qwen3-0.6B
+      - --served-model-name
+      - qwen3-0.6b
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+      - --api-key
+      - sara
+      - --max-model-len
+      - "4096"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 300s
+
+volumes:
+  huggingface_cache:

@@ -33,11 +33,13 @@ def test_db():
         yield session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.state.session_factory = lambda: session
 
     try:
         yield session
     finally:
         app.dependency_overrides.clear()
+        app.state.session_factory = None
         session.close()
         transaction.rollback()
         connection.close()

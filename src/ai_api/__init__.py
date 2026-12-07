@@ -1,23 +1,33 @@
+import asyncio
 import json
 import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 
+import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, select
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from ai_api.config import settings
 from ai_api.db.models import Conversation, Message
-from ai_api.db.session import get_db
+from ai_api.db.session import SessionLocal, get_db
+from ai_api.observability import HTTP_REQUEST_DURATION, HTTP_REQUESTS
 from ai_api.schemas import (
     ChatRequest,
     ChatResponse,
     ConversationDetailResponse,
     ConversationListResponse,
     ConversationSummary,
+)
+from ai_api.services.admission import (
+    InferenceAdmissionController,
+    InferenceRejectedError,
 )
 from ai_api.services.chat_service import build_messages
 from ai_api.services.llm_provider import (
@@ -29,16 +39,111 @@ from ai_api.services.llm_provider import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ai_api")
 
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    limits = httpx.Limits(
+        max_connections=settings.http_max_connections,
+        max_keepalive_connections=settings.http_max_keepalive_connections,
+    )
+    timeout = httpx.Timeout(settings.llm_timeout_seconds)
+
+    async with httpx.AsyncClient(
+        limits=limits,
+        timeout=timeout,
+    ) as client:
+        application.state.http_client = client
+
+        if application.state.session_factory is None:
+            application.state.session_factory = SessionLocal
+
+        application.state.admission = InferenceAdmissionController(
+            max_concurrent=settings.llm_max_concurrent_requests,
+            max_waiting=settings.llm_max_waiting_requests,
+            queue_timeout_seconds=settings.llm_queue_timeout_seconds,
+        )
+
+        if application.state.llm_provider is None:
+            application.state.llm_provider = OpenAICompatibleProvider(
+                client=client,
+                admission=application.state.admission,
+            )
+
+        try:
+            yield
+        finally:
+            application.state.llm_provider = None
+
+
 app = FastAPI(
-    title="AI API",
-    version="0.1.0",
+    title="AI Inference API",
+    version="0.2.0",
+    lifespan=lifespan,
 )
 
-app.state.llm_provider = OpenAICompatibleProvider()
+app.state.llm_provider = None
+app.state.session_factory = None
 
 
 def get_llm_provider(request: Request) -> OpenAICompatibleProvider:
     return request.app.state.llm_provider
+
+
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    request_id = str(uuid.uuid4())
+    request.state.request_id = request_id
+    started = time.perf_counter()
+
+    response = await call_next(request)
+
+    duration = time.perf_counter() - started
+    route = request.scope.get("route")
+    path = getattr(route, "path", request.url.path)
+
+    if path != "/metrics":
+        HTTP_REQUESTS.labels(
+            method=request.method,
+            path=path,
+            status=str(response.status_code),
+        ).inc()
+
+        HTTP_REQUEST_DURATION.labels(
+            method=request.method,
+            path=path,
+        ).observe(duration)
+
+    logger.info(
+        json.dumps(
+            {
+                "request_id": request_id,
+                "method": request.method,
+                "path": path,
+                "status_code": response.status_code,
+                "duration_ms": round(duration * 1000, 2),
+            }
+        )
+    )
+
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.exception_handler(InferenceRejectedError)
+async def inference_rejected_handler(
+    request: Request,
+    exc: InferenceRejectedError,
+):
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "2"},
+        content={
+            "error": {
+                "code": "inference_capacity_exceeded",
+                "message": str(exc),
+            }
+        },
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -65,39 +170,6 @@ async def validation_exception_handler(
             }
         },
     )
-
-
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    request_id = str(uuid.uuid4())
-    request.state.request_id = request_id
-
-    start_time = time.perf_counter()
-
-    response = await call_next(request)
-
-    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-
-    logger.info(
-        json.dumps(
-            {
-                "request_id": request_id,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-            }
-        )
-    )
-
-    response.headers["X-Request-ID"] = request_id
-
-    return response
-
-
-@app.get("/health")
-def health_check() -> dict[str, str]:
-    return {"status": "ok"}
 
 
 @app.exception_handler(Exception)
@@ -129,52 +201,63 @@ async def unexpected_exception_handler(
     )
 
 
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def readiness_check(
+    db: Session = Depends(get_db),  # noqa: B008
+) -> dict[str, str]:
+    db.execute(text("SELECT 1"))
+    return {"status": "ready", "database": "connected"}
+
+
+@app.get("/metrics")
+def metrics() -> Response:
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
+    http_request: Request,
     db: Session = Depends(get_db),  # noqa: B008
     provider=Depends(get_llm_provider),  # noqa: B008
 ):
     try:
-        if request.conversation_id:
-            conversation = db.get(Conversation, request.conversation_id)
+        is_new_conversation = request.conversation_id is None
 
-            if conversation is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Conversation not found",
-                )
-        else:
+        if is_new_conversation:
             conversation = Conversation()
             db.add(conversation)
             db.flush()
+        else:
+            conversation = db.get(Conversation, request.conversation_id)
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+
+        conversation_id = conversation.id
 
         db.add(
             Message(
-                conversation_id=conversation.id,
+                conversation_id=conversation_id,
                 role="user",
                 content=request.message,
             )
         )
         db.flush()
 
-        messages = build_messages(db, conversation.id)
+        messages = build_messages(db, conversation_id)
+
+        # Release the DB connection while inference is running.
+        db.rollback()
+
         reply, model = await provider.complete(messages)
-
-        db.add(
-            Message(
-                conversation_id=conversation.id,
-                role="assistant",
-                content=reply,
-            )
-        )
-        db.commit()
-
-        return ChatResponse(
-            reply=reply,
-            model=model,
-            conversation_id=conversation.id,
-        )
 
     except HTTPException:
         db.rollback()
@@ -189,15 +272,51 @@ async def chat(
         db.rollback()
         raise
 
+    # Save the user and assistant messages atomically after inference succeeds.
+    persistence_db = http_request.app.state.session_factory()
+    try:
+        if is_new_conversation:
+            persistence_db.add(Conversation(id=conversation_id))
+        elif persistence_db.get(Conversation, conversation_id) is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+
+        persistence_db.add_all(
+            [
+                Message(
+                    conversation_id=conversation_id,
+                    role="user",
+                    content=request.message,
+                ),
+                Message(
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=reply,
+                ),
+            ]
+        )
+        persistence_db.commit()
+    except Exception:
+        persistence_db.rollback()
+        raise
+    finally:
+        persistence_db.close()
+
+    return ChatResponse(
+        reply=reply,
+        model=model,
+        conversation_id=conversation_id,
+    )
+
 
 @app.post("/chat/stream")
 async def chat_stream(
-    request: ChatRequest,
+    chat_request: ChatRequest,
+    http_request: Request,
     db: Session = Depends(get_db),  # noqa: B008
     provider=Depends(get_llm_provider),  # noqa: B008
 ):
-    if request.conversation_id:
-        conversation = db.get(Conversation, request.conversation_id)
+    if chat_request.conversation_id:
+        conversation = db.get(Conversation, chat_request.conversation_id)
 
         if conversation is None:
             raise HTTPException(
@@ -215,12 +334,15 @@ async def chat_stream(
         Message(
             conversation_id=conversation_id,
             role="user",
-            content=request.message,
+            content=chat_request.message,
         )
     )
     db.commit()
 
     messages = build_messages(db, conversation_id)
+    db.close()
+
+    session_factory = http_request.app.state.session_factory
 
     async def generate():
         collected = []
@@ -233,27 +355,44 @@ async def chat_stream(
             reply = "".join(collected)
 
             if reply:
-                db.add(
-                    Message(
-                        conversation_id=conversation_id,
-                        role="assistant",
-                        content=reply,
+                persistence_db = session_factory()
+                try:
+                    persistence_db.add(
+                        Message(
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=reply,
+                        )
                     )
-                )
-                db.commit()
+                    persistence_db.commit()
+                except Exception:
+                    persistence_db.rollback()
+                    raise
+                finally:
+                    persistence_db.close()
 
             yield "data: [DONE]\n\n"
 
+        except InferenceRejectedError as exc:
+            error = {
+                "error": str(exc),
+                "code": "inference_capacity_exceeded",
+            }
+            yield f"event: error\ndata: {json.dumps(error)}\n\n"
+            yield "data: [DONE]\n\n"
+
         except (LLMConfigurationError, LLMUnavailableError) as exc:
-            db.rollback()
             error = {"error": str(exc)}
             yield f"event: error\ndata: {json.dumps(error)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        except asyncio.CancelledError:
+            raise
+
         except Exception:
-            db.rollback()
             logger.exception("Streaming inference failed")
             yield 'event: error\ndata: {"error":"Streaming failed"}\n\n'
-        finally:
-            db.close()
+            yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         generate(),
@@ -364,6 +503,6 @@ def get_conversation(
 def main() -> None:
     uvicorn.run(
         "ai_api:app",
-        host="127.0.0.1",
+        host="0.0.0.0",
         port=8000,
     )

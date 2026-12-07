@@ -1,0 +1,46 @@
+
+services:
+  api:
+    environment:
+      LLM_API_KEY: benchmark-key
+      LLM_BASE_URL: http://mock-llm:8001/v1
+      LLM_MODEL: deterministic-mock
+
+  mock-llm:
+    build:
+      context: ./benchmarks
+      dockerfile: Dockerfile
+    container_name: ai_api_mock_llm
+    profiles:
+      - benchmark
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  locust:
+    image: locustio/locust:2.48.0
+    container_name: ai_api_locust
+    profiles:
+      - benchmark
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./benchmarks/locustfile.py:/mnt/locust/locustfile.py:ro
+      - ./benchmark-results:/mnt/locust/results
+    command:
+      - "-f"
+      - "/mnt/locust/locustfile.py"
+      - "--host"
+      - "http://api:8000"
+    depends_on:
+      api:
+        condition: service_healthy
+      mock-llm:
+        condition: service_healthy
+
