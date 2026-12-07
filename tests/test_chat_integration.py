@@ -36,7 +36,7 @@ def test_new_chat_persists_conversation_and_messages(
 
     assert {message.content for message in messages} == {
         "Hello AI",
-        "You said: Hello AI",
+        "Test response: Hello AI",
     }
 
 
@@ -76,9 +76,9 @@ def test_existing_conversation_is_reused(
     contents = {message.content for message in messages}
 
     assert "First message" in contents
-    assert "You said: First message" in contents
+    assert "Test response: First message" in contents
     assert "Second message" in contents
-    assert "You said: Second message" in contents
+    assert "Test response: Second message" in contents
 
 
 def test_unknown_conversation_returns_404(
@@ -101,25 +101,32 @@ def test_unknown_conversation_returns_404(
     assert test_db.scalars(select(Message)).all() == []
 
 
+class FailingProvider:
+    async def complete(self, messages):
+        from ai_api.services.llm_provider import LLMUnavailableError
+
+        raise LLMUnavailableError("Simulated inference failure")
+
+
 def test_failed_chat_does_not_leave_partial_records(
     client,
-    test_db: Session,
-    monkeypatch,
+    test_db,
 ):
-    def failing_reply(message: str) -> str:
-        raise RuntimeError("Simulated inference failure")
+    from ai_api import app, get_llm_provider
 
-    monkeypatch.setattr(
-        "ai_api.generate_reply",
-        failing_reply,
-    )
+    app.dependency_overrides[get_llm_provider] = lambda: FailingProvider()
 
-    response = client.post(
-        "/chat",
-        json={"message": "This should fail"},
-    )
+    try:
+        response = client.post(
+            "/chat",
+            json={"message": "This should fail"},
+        )
 
-    assert response.status_code == 500
+        assert response.status_code == 502
+        assert test_db.scalars(select(Conversation)).all() == []
+        assert test_db.scalars(select(Message)).all() == []
+    finally:
+        app.dependency_overrides.pop(get_llm_provider, None)
 
     assert test_db.scalars(select(Conversation)).all() == []
     assert test_db.scalars(select(Message)).all() == []

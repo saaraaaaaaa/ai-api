@@ -1,13 +1,10 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ai_api import app, unexpected_exception_handler
-
-client = TestClient(app)
+from ai_api import unexpected_exception_handler
 
 
 def test_unexpected_error_response():
-    from fastapi.testclient import TestClient
 
     test_app = FastAPI()
 
@@ -31,31 +28,26 @@ def test_unexpected_error_response():
     assert "Database credentials leaked" not in response.text
 
 
-def test_health_check():
+def test_health_check(client):
     response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
 
-def test_chat_success():
-    response = client.post(
-        "/chat",
-        json={"message": "Hello AI"},
-    )
+def test_chat_success(client):
+    response = client.post("/chat", json={"message": "Hello AI"})
 
     assert response.status_code == 200
 
     data = response.json()
-
-    assert data["reply"] == "You said: Hello AI"
-    assert data["model"] == "stub"
+    assert data["reply"] == "Test response: Hello AI"
+    assert data["model"] == "test-model"
     assert "conversation_id" in data
-
     assert len(data["conversation_id"]) == 36
 
 
-def test_chat_empty_message():
+def test_chat_empty_message(client):
     response = client.post(
         "/chat",
         json={"message": ""},
@@ -64,7 +56,7 @@ def test_chat_empty_message():
     assert response.status_code == 422
 
 
-def test_chat_missing_message():
+def test_chat_missing_message(client):
     response = client.post(
         "/chat",
         json={},
@@ -73,7 +65,7 @@ def test_chat_missing_message():
     assert response.status_code == 422
 
 
-def test_chat_message_too_long():
+def test_chat_message_too_long(client):
     response = client.post(
         "/chat",
         json={"message": "a" * 4001},
@@ -82,7 +74,7 @@ def test_chat_message_too_long():
     assert response.status_code == 422
 
 
-def test_chat_validation_error_format():
+def test_chat_validation_error_format(client):
     response = client.post(
         "/chat",
         json={"message": ""},

@@ -8,6 +8,7 @@ from ai_api import app
 from ai_api.db import models  # noqa: F401
 from ai_api.db.base import Base
 from ai_api.db.session import get_db
+from tests.fake_provider import FakeProvider
 
 
 @pytest.fixture
@@ -45,8 +46,12 @@ def test_db():
 
 @pytest.fixture
 def client(test_db):
+    app.state.llm_provider = FakeProvider()
+
     with TestClient(
         app,
         raise_server_exceptions=False,
     ) as test_client:
         yield test_client
+
+    app.state.llm_provider = None

@@ -1,13 +1,31 @@
-from ai_api.services.chat_service import generate_reply
+from ai_api.db.models import Conversation, Message
+from ai_api.services.chat_service import build_messages
 
 
-def test_generate_reply():
-    result = generate_reply("Hello AI")
+def test_build_messages(test_db):
+    conversation = Conversation()
+    test_db.add(conversation)
+    test_db.flush()
 
-    assert result == "You said: Hello AI"
+    test_db.add_all(
+        [
+            Message(
+                conversation_id=conversation.id,
+                role="user",
+                content="Hello",
+            ),
+            Message(
+                conversation_id=conversation.id,
+                role="assistant",
+                content="Hi there",
+            ),
+        ]
+    )
+    test_db.flush()
 
+    messages = build_messages(test_db, conversation.id)
 
-def test_generate_reply_empty_string():
-    result = generate_reply("")
-
-    assert result == "You said: "
+    assert messages == [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Hi there"},
+    ]

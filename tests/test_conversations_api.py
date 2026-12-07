@@ -82,10 +82,7 @@ def test_get_conversation_returns_messages(client):
 
     contents = {message["content"] for message in data["messages"]}
 
-    assert contents == {
-        "Hello history",
-        "You said: Hello history",
-    }
+    assert contents == {"Hello history", "Test response: Hello history"}
 
 
 def test_get_conversation_message_pagination(client):

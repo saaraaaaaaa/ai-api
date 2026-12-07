@@ -6,7 +6,7 @@ import uuid
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -19,7 +19,12 @@ from ai_api.schemas import (
     ConversationListResponse,
     ConversationSummary,
 )
-from ai_api.services.chat_service import generate_reply
+from ai_api.services.chat_service import build_messages
+from ai_api.services.llm_provider import (
+    LLMConfigurationError,
+    LLMUnavailableError,
+    OpenAICompatibleProvider,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ai_api")
@@ -28,6 +33,12 @@ app = FastAPI(
     title="AI API",
     version="0.1.0",
 )
+
+app.state.llm_provider = OpenAICompatibleProvider()
+
+
+def get_llm_provider(request: Request) -> OpenAICompatibleProvider:
+    return request.app.state.llm_provider
 
 
 @app.exception_handler(RequestValidationError)
@@ -119,16 +130,14 @@ async def unexpected_exception_handler(
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(
+async def chat(
     request: ChatRequest,
     db: Session = Depends(get_db),  # noqa: B008
+    provider=Depends(get_llm_provider),  # noqa: B008
 ):
     try:
         if request.conversation_id:
-            conversation = db.get(
-                Conversation,
-                request.conversation_id,
-            )
+            conversation = db.get(Conversation, request.conversation_id)
 
             if conversation is None:
                 raise HTTPException(
@@ -140,33 +149,120 @@ def chat(
             db.add(conversation)
             db.flush()
 
-        user_message = Message(
-            conversation_id=conversation.id,
-            role="user",
-            content=request.message,
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                role="user",
+                content=request.message,
+            )
         )
-        db.add(user_message)
+        db.flush()
 
-        reply = generate_reply(request.message)
+        messages = build_messages(db, conversation.id)
+        reply, model = await provider.complete(messages)
 
-        assistant_message = Message(
-            conversation_id=conversation.id,
-            role="assistant",
-            content=reply,
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                role="assistant",
+                content=reply,
+            )
         )
-        db.add(assistant_message)
-
         db.commit()
 
         return ChatResponse(
             reply=reply,
-            model="stub",
+            model=model,
             conversation_id=conversation.id,
         )
 
+    except HTTPException:
+        db.rollback()
+        raise
+    except LLMConfigurationError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except LLMUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception:
         db.rollback()
         raise
+
+
+@app.post("/chat/stream")
+async def chat_stream(
+    request: ChatRequest,
+    db: Session = Depends(get_db),  # noqa: B008
+    provider=Depends(get_llm_provider),  # noqa: B008
+):
+    if request.conversation_id:
+        conversation = db.get(Conversation, request.conversation_id)
+
+        if conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found",
+            )
+    else:
+        conversation = Conversation()
+        db.add(conversation)
+        db.flush()
+
+    conversation_id = conversation.id
+
+    db.add(
+        Message(
+            conversation_id=conversation_id,
+            role="user",
+            content=request.message,
+        )
+    )
+    db.commit()
+
+    messages = build_messages(db, conversation_id)
+
+    async def generate():
+        collected = []
+
+        try:
+            async for token in provider.stream(messages):
+                collected.append(token)
+                yield f"data: {json.dumps({'delta': token})}\n\n"
+
+            reply = "".join(collected)
+
+            if reply:
+                db.add(
+                    Message(
+                        conversation_id=conversation_id,
+                        role="assistant",
+                        content=reply,
+                    )
+                )
+                db.commit()
+
+            yield "data: [DONE]\n\n"
+
+        except (LLMConfigurationError, LLMUnavailableError) as exc:
+            db.rollback()
+            error = {"error": str(exc)}
+            yield f"event: error\ndata: {json.dumps(error)}\n\n"
+        except Exception:
+            db.rollback()
+            logger.exception("Streaming inference failed")
+            yield 'event: error\ndata: {"error":"Streaming failed"}\n\n'
+        finally:
+            db.close()
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get(
